@@ -18,6 +18,7 @@ Welcome! This guide explains the key principles and patterns that make a codebas
 10. [Testing Strategy](#testing-strategy)
 11. [Fast Tooling](#fast-tooling)
 12. [Putting It All Together](#putting-it-all-together)
+13. [Autoresearch Loop (Bilevel + Hyperagent)](#autoresearch-loop-bilevel--hyperagent)
 
 ---
 
@@ -1985,6 +1986,100 @@ bun test
 
 - [CLAUDE.md](./CLAUDE.md) - Instructions for AI agents
 - [README.md](./README.md) - Quick start guide
+
+---
+
+## Autoresearch Loop (Bilevel + Hyperagent)
+
+This template ships with an autonomous, two-level optimization loop you can point at any measurable task in the repo. It is the same pattern Karpathy used in [`autoresearch`](https://github.com/karpathy/autoresearch) and that Shopify used to land [Liquid PR #2056](https://github.com/Shopify/liquid/pull/2056) (~120 experiments, 53% perf win).
+
+### The two levels
+
+| Level | What it edits | What drives it | Where it lives |
+|---|---|---|---|
+| **Inner loop** (autoresearch) | Source code, within the `allowed_files` whitelist | A project-local `./program.md` (task, metric, eval command, allowed files) | `.claude/skills/autoresearch/SKILL.md` |
+| **Fan-out** (hyperagent) | Same as inner, but K hypotheses in parallel git worktrees | `parallel_hypotheses` field in `program.md` | `.claude/skills/hyperagent/SKILL.md` |
+| **Outer loop** (bilevel-refine) | `./program.md` itself | Patterns in the accumulated `experiment_runs` log | `.claude/skills/bilevel-refine/SKILL.md` |
+
+The inner loop optimizes **code**. The outer loop optimizes the **program** that drives the inner loop. That recursive structure is what "bilevel" means here.
+
+### Quick start
+
+```bash
+# 1. Copy the template into your repo
+cp .claude/skills/autoresearch/program.md.template ./program.md
+
+# 2. Edit ./program.md — set task, metric, eval_command, allowed_files
+
+# 3. Make sure your working tree is clean (the loop uses git for accept/revert)
+git status
+
+# 4. Run the inner loop
+/autoresearch
+```
+
+The loop will run `max_iterations` (default 12) iterations, each one:
+1. Forms a hypothesis from `program.md` + recent run history
+2. Edits files (only those matching `allowed_files`)
+3. Runs `eval_command`, parses `METRIC=<n>` from its output
+4. Compares to best-so-far. If improved → `git commit`; else `git restore` + revert
+5. Records the iteration to the SQLite `experiment_runs` table
+
+### Inspecting results
+
+Every iteration is logged to the SQLite `experiments` and `experiment_runs` tables (see `src/core/database/schema.ts`). Query via the CLI shim:
+
+```bash
+bun run experiments list
+bun run experiments summary --experiment-id <id>
+bun run experiments runs    --experiment-id <id>
+```
+
+Or browse via Drizzle Studio: `bun run db:studio`.
+
+### Worked example: tighten lint warnings on the polls feature
+
+```yaml
+# program.md
+task: "Reduce lint warnings in src/features/polls without regressing tests"
+metric: "lint_warnings"
+metric_direction: "min"
+eval_command: "bun run lint 2>&1 | awk '/Found [0-9]+ warning/ {print \"METRIC=\" $2}' | tail -n 1"
+allowed_files:
+  - "src/features/polls/**/*.ts"
+  - "src/features/polls/**/*.tsx"
+max_iterations: 12
+patience: 5
+parallel_hypotheses: 1
+```
+
+Run `/autoresearch` and walk away. After ≥10 iterations, run `/autoresearch --refine` to let the outer loop propose a tightening of the `task` or `eval_command` based on what worked.
+
+### Hyperagent fan-out
+
+If `parallel_hypotheses > 1`, the inner loop hands off to the **hyperagent** skill. The hyperagent:
+
+1. Generates `K` *distinct* hypotheses for the next round
+2. Spawns `K` subagents — each in its own git worktree (built into Claude Code's `Agent` tool via `isolation: "worktree"`)
+3. Each subagent runs ONE iteration in isolation and reports back JSON
+4. The hyperagent picks the winner by metric, cherry-picks its commit, discards the loser worktrees, and records all K runs (winner=`accepted`, others=`reverted`/`errored`)
+
+This is the "agent that composes agents" reading of the Hyperagents pattern, kept simple: one round = one decision.
+
+### What "bilevel" actually does
+
+After 10+ inner iterations, run `/autoresearch --refine`. The bilevel-refine skill:
+
+1. Reads the run log via `bun run experiments runs`
+2. Computes diagnostics: accept rate, error rate, metric trajectory, hypothesis-cluster diversity
+3. Proposes a unified diff against `./program.md` — typically narrowing the task, swapping the metric, or fixing a brittle eval_command
+4. **Default is propose-only.** Pass `--auto` to apply + commit the diff and record the bilevel iteration as its own row in `experiment_runs`.
+
+The git history of `program.md` plus the rows in `experiment_runs` together form the persistent state of both levels — no in-memory-only state, easy to review like any other code change.
+
+### Why this fits the framework
+
+Nothing was added to the runtime (no Anthropic SDK, no LLM dependency). The skills are plain Markdown that Claude Code executes; the experiments table reuses the existing SQLite + Drizzle infrastructure; the CLI shim is a thin wrapper around the same vertical-slice service that any other feature would use. The autoresearch loop is **a feature of this template**, built using the same patterns the template teaches.
 
 ---
 

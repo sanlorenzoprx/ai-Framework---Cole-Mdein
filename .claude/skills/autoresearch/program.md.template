@@ -1,0 +1,74 @@
+# program.md — autoresearch task definition
+
+This file is the human-authored "skill" that defines what the autoresearch loop should optimize. Copy this template to the repo root as `./program.md`, then edit the YAML block + the prose sections below. Modifying this file *between* loops is the bilevel mechanism (see `.claude/skills/bilevel-refine`).
+
+## Setup
+
+Configure the loop here. The fenced block below MUST be valid YAML and is parsed by the `autoresearch` skill. Everything else on this page is human-readable context.
+
+```autoresearch
+task: "Reduce lint warnings in src/features/polls without regressing tests"
+metric: "lint_warnings"
+metric_direction: "min"
+eval_command: "bun run lint 2>&1 | awk '/Found [0-9]+ warning/ {print \"METRIC=\" $2}' | tail -n 1"
+allowed_files:
+  - "src/features/polls/**/*.ts"
+  - "src/features/polls/**/*.tsx"
+max_iterations: 12
+patience: 5
+parallel_hypotheses: 1
+```
+
+Required fields:
+
+| Field | What it does |
+|---|---|
+| `task` | One-line description of the goal. The agent reads this each iteration. |
+| `metric` | Name of the scalar to optimize. Used as a label only. |
+| `metric_direction` | `min` (lower is better, e.g. lint warnings, test failures, latency) or `max` (higher is better, e.g. coverage %). |
+| `eval_command` | Single bash command. MUST print exactly one line `METRIC=<number>` to stdout/stderr. Should also fail (non-zero exit) when the change breaks the build/tests so the iteration is reverted. |
+| `allowed_files` | Glob patterns the agent may edit. Anything else is off-limits. Keep this narrow — narrow scope = faster, safer loops. |
+| `max_iterations` | Hard stop after this many iterations. |
+| `patience` | Stop early if this many consecutive iterations are non-improvements. |
+| `parallel_hypotheses` | If `>1`, the loop hands off to `.claude/skills/hyperagent` and runs that many hypotheses in parallel worktrees per round. |
+
+## Experimentation
+
+What kinds of edits are encouraged? What constraints matter beyond `allowed_files`?
+
+- Prefer small, single-concern diffs.
+- A 0.001 metric improvement that adds 20 lines of hacky code is **not** worth it — keep code in line with `CLAUDE.md` style rules.
+- Maintain test coverage — the eval_command should run tests as part of the metric.
+
+## Output format
+
+`eval_command` MUST print one line of the form:
+
+```
+METRIC=<number>
+```
+
+Examples:
+- `lint warnings`: `bun run lint 2>&1 | awk '/Found [0-9]+ warning/ {print "METRIC=" $2}'`
+- `test failures`: `bun test 2>&1 | awk '/[0-9]+ fail/ {print "METRIC=" $1}'`
+- `bundle size kb`: `bun run build 2>&1 | awk '/First Load JS/ {print "METRIC=" $4; exit}'`
+
+If the eval fails to print a METRIC line, the iteration is logged as `errored` and reverted.
+
+## Logging results
+
+Every iteration is recorded in the SQLite `experiment_runs` table (see `src/features/experiments/`). Inspect with:
+
+```bash
+bun run experiments list
+bun run experiments summary --experiment-id <id>
+bun run experiments runs    --experiment-id <id>
+```
+
+Or via Drizzle Studio: `bun run db:studio`.
+
+## The experiment loop (informational)
+
+The agent runs the loop autonomously per `.claude/skills/autoresearch/SKILL.md`. You do not need to babysit it. To stop early, send Ctrl-C; the current iteration's changes (if any) will be either committed (improvement) or reverted (non-improvement).
+
+To refine *this file* based on accumulated results (the bilevel outer loop), invoke `.claude/skills/bilevel-refine`.
